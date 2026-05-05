@@ -69,6 +69,14 @@ var TREE_UI_STATE = {
   cachedRedoHistory: null,
   productFlattenCache: null,
   addFlattenCache: null,
+  objectVisibleCache: null,
+  objectCoordsCache: null,
+  objectFixedCache: null,
+  objectBgColorCache: null,
+  renderedTreeMeta: null,
+  renderedNodeBoxByPath: null,
+  renderedBoxAuxObjects: null,
+  selectedBoxName: "",
   redoAvailable: false,
   latexHistory: [],
   treePosName: "TreePos",
@@ -91,6 +99,8 @@ if (typeof globalThis !== "undefined") {
 }
 
 function InitializeOperationTreeUI() {
+  resetTreeRenderingTracking();
+  clearTreeDrawing(TREE_UI_STATE.prefix);
   ensureInitialExpressionInput();
   ensureGlobalTreeClickListener();
   HandleInitialExpressionUpdate();
@@ -262,12 +272,25 @@ function DrawListTree(name1, name2) {
   try {
     var tree = getGeoGebraListValue(name1);
     var prefix = name2 || "Tree";
+    var previousPrefix = TREE_UI_STATE.prefix;
+    var layout;
     TREE_UI_STATE.treeName = name1;
     TREE_UI_STATE.prefix = prefix;
-    clearTreeDrawing(prefix);
+    if (previousPrefix && previousPrefix !== prefix) {
+      clearTreeDrawing(previousPrefix);
+    }
+    if (shouldColdStartClearTree(prefix)) {
+      clearTreeDrawing(prefix);
+    }
 
-    var layout = buildTreeLayout(tree);
+    layout = buildTreeLayout(tree);
     renderTreeLayout(layout, prefix);
+    trimRenderedTreeObjects(prefix, layout.nodes.length, layout.edges.length);
+    TREE_UI_STATE.renderedTreeMeta = {
+      prefix: prefix,
+      nodeCount: layout.nodes.length,
+      edgeCount: layout.edges.length
+    };
     ensureGlobalTreeClickListener();
     ensureDerivedOutputsInitialized(tree);
     updateCommuteButtonVisibility();
@@ -312,23 +335,6 @@ function GetCaptionOfSubtree(name1, name2, name3, name4) {
         name4 + ' = "' + escapeGeoGebraCommandString(safeErrorMessage(err)) + '"'
       );
     }
-  }
-}
-
-function FindCaptionOfSubtree(name1, name2, name3) {
-  try {
-    var tree = getGeoGebraListValue(name1);
-    var subtree = getGeoGebraListValue(name2);
-    var path = findPathOfSubtree(tree, subtree);
-
-    if (path === null) {
-      throw new Error("Subtree not found");
-    }
-
-    ggbApplet.evalCommand(name3 + ' = "' + escapeGeoGebraCommandString(path) + '"');
-  } catch (err) {
-    reportError(err);
-    ggbApplet.evalCommand(name3 + ' = "' + escapeGeoGebraCommandString("error: " + safeErrorMessage(err)) + '"');
   }
 }
 
@@ -448,6 +454,115 @@ function resetTraversalCaches() {
   TREE_UI_STATE.addFlattenCache = Object.create(null);
 }
 
+function resetUiObjectCaches() {
+  TREE_UI_STATE.objectVisibleCache = Object.create(null);
+  TREE_UI_STATE.objectCoordsCache = Object.create(null);
+  TREE_UI_STATE.objectFixedCache = Object.create(null);
+  TREE_UI_STATE.objectBgColorCache = Object.create(null);
+  if (!TREE_UI_STATE.renderedBoxAuxObjects) {
+    TREE_UI_STATE.renderedBoxAuxObjects = Object.create(null);
+  }
+}
+
+function ensureUiObjectCaches() {
+  if (!TREE_UI_STATE.objectVisibleCache) {
+    resetUiObjectCaches();
+  }
+}
+
+function forgetUiObjectCache(name) {
+  ensureUiObjectCaches();
+  delete TREE_UI_STATE.objectVisibleCache[name];
+  delete TREE_UI_STATE.objectCoordsCache[name];
+  delete TREE_UI_STATE.objectFixedCache[name];
+  delete TREE_UI_STATE.objectBgColorCache[name];
+}
+
+function getTrackedBoxAuxObjects(boxName) {
+  if (!TREE_UI_STATE.renderedBoxAuxObjects) {
+    TREE_UI_STATE.renderedBoxAuxObjects = Object.create(null);
+  }
+  return TREE_UI_STATE.renderedBoxAuxObjects[boxName] || [];
+}
+
+function setTrackedBoxAuxObjects(boxName, objectNames) {
+  if (!TREE_UI_STATE.renderedBoxAuxObjects) {
+    TREE_UI_STATE.renderedBoxAuxObjects = Object.create(null);
+  }
+  TREE_UI_STATE.renderedBoxAuxObjects[boxName] = objectNames.slice(0);
+}
+
+function clearTrackedBoxAuxObjects(boxName) {
+  if (TREE_UI_STATE.renderedBoxAuxObjects) {
+    delete TREE_UI_STATE.renderedBoxAuxObjects[boxName];
+  }
+}
+
+function cleanupTrackedBoxAuxObjects(boxName) {
+  var auxNames = getTrackedBoxAuxObjects(boxName);
+  var i;
+
+  for (i = 0; i < auxNames.length; i++) {
+    deleteIfExists(auxNames[i]);
+    forgetUiObjectCache(auxNames[i]);
+  }
+  clearTrackedBoxAuxObjects(boxName);
+}
+
+function setObjectVisibleCached(name, visible) {
+  ensureUiObjectCaches();
+  if (!buttonExists(name) || !ggbApplet.setVisible) {
+    return;
+  }
+  if (TREE_UI_STATE.objectVisibleCache[name] === !!visible) {
+    return;
+  }
+  ggbApplet.setVisible(name, visible);
+  TREE_UI_STATE.objectVisibleCache[name] = !!visible;
+}
+
+function setObjectCoordsCached(name, x, y) {
+  var key;
+  ensureUiObjectCaches();
+  if (!buttonExists(name) || !ggbApplet.setCoords) {
+    return;
+  }
+  key = String(roundCoord(x)) + "," + String(roundCoord(y));
+  if (TREE_UI_STATE.objectCoordsCache[name] === key) {
+    return;
+  }
+  ggbApplet.setCoords(name, x, y);
+  TREE_UI_STATE.objectCoordsCache[name] = key;
+}
+
+function setObjectFixedCached(name, fixed, selectionAllowed) {
+  var key;
+  ensureUiObjectCaches();
+  if (!buttonExists(name) || !ggbApplet.setFixed) {
+    return;
+  }
+  key = (fixed ? "1" : "0") + "|" + (selectionAllowed ? "1" : "0");
+  if (TREE_UI_STATE.objectFixedCache[name] === key) {
+    return;
+  }
+  ggbApplet.setFixed(name, fixed, selectionAllowed);
+  TREE_UI_STATE.objectFixedCache[name] = key;
+}
+
+function setObjectBgColorCached(name, r, g, b) {
+  var key;
+  ensureUiObjectCaches();
+  if (!buttonExists(name) || !ggbApplet.setBgColor) {
+    return;
+  }
+  key = String(r) + "," + String(g) + "," + String(b);
+  if (TREE_UI_STATE.objectBgColorCache[name] === key) {
+    return;
+  }
+  ggbApplet.setBgColor(name, r, g, b);
+  TREE_UI_STATE.objectBgColorCache[name] = key;
+}
+
 function getTraversalCache(cacheName) {
   if (!TREE_UI_STATE[cacheName]) {
     TREE_UI_STATE[cacheName] = Object.create(null);
@@ -498,17 +613,6 @@ function PointToScreenPixels(name1, name2) {
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(name2, []);
-  }
-}
-
-function getOptionalGeoGebraString(name) {
-  if (ggbApplet.exists && !ggbApplet.exists(name)) {
-    return "";
-  }
-  try {
-    return getGeoGebraString(name);
-  } catch (err) {
-    return "";
   }
 }
 
@@ -1429,36 +1533,6 @@ function cloneTree(tree) {
   return out;
 }
 
-function findPathOfSubtree(tree, subtree) {
-  function visit(node, path) {
-    var i;
-    var found;
-
-    if (treesEqual(node, subtree)) {
-      return path;
-    }
-
-    if (!isArray(node) || node.length === 0) {
-      return null;
-    }
-
-    if (isTypedLeaf(node)) {
-      return null;
-    }
-
-    for (i = 1; i < node.length; i++) {
-      found = visit(node[i], path + String(i));
-      if (found !== null) {
-        return found;
-      }
-    }
-
-    return null;
-  }
-
-  return visit(tree, "");
-}
-
 function treesEqual(a, b) {
   var i;
 
@@ -1775,6 +1849,7 @@ function renderTreeLayout(layout, prefix) {
   var boxBorderColor = [30, 90, 160];
   var textColor = [20, 20, 20];
   var selectedPath = getSelectedTreePath();
+  var pathToBoxName = Object.create(null);
 
   for (var j = 0; j < layout.nodes.length; j++) {
     addNodeGeometry(layout.nodes[j], xSpacing, ySpacing);
@@ -1790,14 +1865,13 @@ function renderTreeLayout(layout, prefix) {
     var x2 = treeCoordExpression("x", child.centerX);
     var y2 = treeCoordExpression("y", child.topY);
 
+    forgetUiObjectCache(edgeName);
     ggbApplet.evalCommand(edgeName + " = Segment((" + x1 + "," + y1 + "),(" + x2 + "," + y2 + "))");
     if (ggbApplet.setColor) {
       ggbApplet.setColor(edgeName, segmentColor[0], segmentColor[1], segmentColor[2]);
     }
     hideGeneratedLabel(edgeName);
-    if (ggbApplet.setFixed) {
-      ggbApplet.setFixed(edgeName, true, false);
-    }
+    setObjectFixedCached(edgeName, true, false);
   }
 
   for (var j = 0; j < layout.nodes.length; j++) {
@@ -1836,18 +1910,16 @@ function renderTreeLayout(layout, prefix) {
     if (ggbApplet.setFilling) {
       ggbApplet.setFilling(boxName, 0.15);
     }
-    if (ggbApplet.setBgColor) {
-      ggbApplet.setBgColor(boxName, nodeBoxColor[0], nodeBoxColor[1], nodeBoxColor[2]);
-    }
+    setObjectBgColorCached(boxName, nodeBoxColor[0], nodeBoxColor[1], nodeBoxColor[2]);
     if (ggbApplet.setCaption) {
       ggbApplet.setCaption(boxName, nodeStoredPath);
     }
     hideGeneratedLabel(boxName);
-    if (ggbApplet.setFixed) {
-      ggbApplet.setFixed(boxName, false, true);
-    }
+    setObjectFixedCached(boxName, false, true);
     registerTreeBoxClick(boxName);
+    pathToBoxName[nodeStoredPath] = boxName;
 
+    forgetUiObjectCache(textName);
     ggbApplet.evalCommand(
       textName +
         ' = Text("' +
@@ -1868,10 +1940,11 @@ function renderTreeLayout(layout, prefix) {
       ggbApplet.setColor(textName, textColor[0], textColor[1], textColor[2]);
     }
     hideGeneratedLabel(textName);
-    if (ggbApplet.setFixed) {
-      ggbApplet.setFixed(textName, true, false);
-    }
+    setObjectFixedCached(textName, true, false);
   }
+
+  TREE_UI_STATE.renderedNodeBoxByPath = pathToBoxName;
+  TREE_UI_STATE.selectedBoxName = selectedPath !== "" ? (pathToBoxName[selectedPath] || "") : "";
 }
 
 function nodeLabelToDisplay(label) {
@@ -1911,36 +1984,23 @@ function decodeStoredTreePath(path) {
 }
 
 function updateSelectedNodeHighlight(selectedPath) {
-  var names = getAllObjectNamesSafe();
   var normalColor = [245, 248, 252];
   var selectedColor = [218, 232, 250];
-  var prefix = TREE_UI_STATE.prefix + "_B";
+  var pathMap = TREE_UI_STATE.renderedNodeBoxByPath || Object.create(null);
+  var previousBoxName = TREE_UI_STATE.selectedBoxName || "";
+  var nextBoxName = selectedPath !== "" ? (pathMap[selectedPath] || "") : "";
 
   if (!ggbApplet.setBgColor) {
     return;
   }
 
-  for (var i = 0; i < names.length; i++) {
-    var name = String(names[i]);
-    if (name.indexOf(prefix) !== 0) {
-      continue;
-    }
-
-    var path = "";
-    try {
-      if (ggbApplet.getCaption) {
-        path = String(ggbApplet.getCaption(name) || "");
-      }
-    } catch (err) {
-      path = "";
-    }
-
-    if (selectedPath !== "" && path === selectedPath) {
-      ggbApplet.setBgColor(name, selectedColor[0], selectedColor[1], selectedColor[2]);
-    } else {
-      ggbApplet.setBgColor(name, normalColor[0], normalColor[1], normalColor[2]);
-    }
+  if (previousBoxName && previousBoxName !== nextBoxName) {
+    setObjectBgColorCached(previousBoxName, normalColor[0], normalColor[1], normalColor[2]);
   }
+  if (nextBoxName) {
+    setObjectBgColorCached(nextBoxName, selectedColor[0], selectedColor[1], selectedColor[2]);
+  }
+  TREE_UI_STATE.selectedBoxName = nextBoxName;
 }
 
 function addNodeGeometry(node, xSpacing, ySpacing) {
@@ -2057,34 +2117,6 @@ function isFiniteNumber(value) {
   return typeof value === "number" && isFinite(value);
 }
 
-function getLayoutBounds(layout) {
-  var left = 0;
-  var right = 0;
-  var top = 0;
-  var bottom = 0;
-
-  if (layout.nodes.length > 0) {
-    left = layout.nodes[0].leftXCoord;
-    right = layout.nodes[0].rightXCoord;
-    top = layout.nodes[0].topY;
-    bottom = layout.nodes[0].bottomY;
-  }
-
-  for (var i = 1; i < layout.nodes.length; i++) {
-    left = Math.min(left, layout.nodes[i].leftXCoord);
-    right = Math.max(right, layout.nodes[i].rightXCoord);
-    top = Math.max(top, layout.nodes[i].topY);
-    bottom = Math.min(bottom, layout.nodes[i].bottomY);
-  }
-
-  return {
-    left: left,
-    right: right,
-    top: top,
-    bottom: bottom
-  };
-}
-
 function shiftNodeGeometry(node, dx, dy) {
   node.centerX += dx;
   node.centerY += dy;
@@ -2105,17 +2137,36 @@ function roundCoord(x) {
 }
 
 function createSelectableNodeBox(boxName, command) {
+  var auxNames;
+  if (buttonExists(boxName)) {
+    forgetUiObjectCache(boxName);
+    ggbApplet.evalCommand(command);
+    hideGeneratedLabel(boxName);
+    auxNames = getTrackedBoxAuxObjects(boxName);
+    for (var j = 0; j < auxNames.length; j++) {
+      if (auxNames[j] !== boxName && ggbApplet.setFixed) {
+        ggbApplet.setFixed(auxNames[j], true, false);
+      }
+      hideGeneratedLabel(auxNames[j]);
+    }
+    return;
+  }
   var beforeNames = getAllObjectNamesSafe();
   ggbApplet.evalCommand(command);
   var afterNames = getAllObjectNamesSafe();
   var createdNames = findNewObjectNames(beforeNames, afterNames);
+  auxNames = [];
 
   for (var i = 0; i < createdNames.length; i++) {
     if (createdNames[i] !== boxName && ggbApplet.setFixed) {
       ggbApplet.setFixed(createdNames[i], true, false);
     }
     hideGeneratedLabel(createdNames[i]);
+    if (createdNames[i] !== boxName) {
+      auxNames.push(createdNames[i]);
+    }
   }
+  setTrackedBoxAuxObjects(boxName, auxNames);
 }
 
 function getTransformationButtonStates(subtree) {
@@ -2591,15 +2642,9 @@ function positionUiButton(buttonName, xOffset) {
   if (!buttonExists(buttonName)) {
     return;
   }
-  if (ggbApplet.setFixed) {
-    ggbApplet.setFixed(buttonName, false, true);
-  }
-  if (ggbApplet.setCoords) {
-    ggbApplet.setCoords(buttonName, baseX + xOffset, baseY);
-  }
-  if (ggbApplet.setFixed) {
-    ggbApplet.setFixed(buttonName, true, true);
-  }
+  setObjectFixedCached(buttonName, false, true);
+  setObjectCoordsCached(buttonName, baseX + xOffset, baseY);
+  setObjectFixedCached(buttonName, true, true);
 }
 
 function positionAdvancedUiButton(buttonName, xOffset, yOffset) {
@@ -2611,42 +2656,17 @@ function positionAdvancedUiButton(buttonName, xOffset, yOffset) {
   if (!buttonExists(buttonName)) {
     return;
   }
-  if (ggbApplet.setFixed) {
-    ggbApplet.setFixed(buttonName, false, true);
-  }
-  if (ggbApplet.setCoords) {
-    ggbApplet.setCoords(buttonName, baseX + xOffset, baseY - startOffset - yOffset);
-  }
-  if (ggbApplet.setFixed) {
-    ggbApplet.setFixed(buttonName, true, true);
-  }
+  setObjectFixedCached(buttonName, false, true);
+  setObjectCoordsCached(buttonName, baseX + xOffset, baseY - startOffset - yOffset);
+  setObjectFixedCached(buttonName, true, true);
 }
 
 function setButtonVisible(buttonName, visible) {
-  if (buttonExists(buttonName) && ggbApplet.setVisible) {
-    ggbApplet.setVisible(buttonName, visible);
-  }
+  setObjectVisibleCached(buttonName, visible);
 }
 
 function buttonExists(buttonName) {
   return !(ggbApplet.exists && !ggbApplet.exists(buttonName));
-}
-
-function getButtonBaseScreenPosition() {
-  var x = getPointX(TREE_UI_STATE.buttonPosName, getPointX(TREE_UI_STATE.treePosName, TREE_UI_STATE.rootX));
-  var y = getPointY(TREE_UI_STATE.buttonPosName, getPointY(TREE_UI_STATE.treePosName, TREE_UI_STATE.rootY) + 1);
-
-  if (ggbApplet.toScreenCoordX && ggbApplet.toScreenCoordY) {
-    return {
-      x: Math.round(ggbApplet.toScreenCoordX(x)),
-      y: Math.round(ggbApplet.toScreenCoordY(y))
-    };
-  }
-
-  return {
-    x: Math.round(x),
-    y: Math.round(y)
-  };
 }
 
 function ensureInitialExpressionInput() {
@@ -2987,9 +3007,7 @@ function HandleCommuteButtonClick() {
     var swapped = [subtree[0], cloneTree(subtree[2]), cloneTree(subtree[1])];
     var newTree = replaceSubtreeByPath(tree, path, swapped);
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, swapped);
-    finishCommand(newTree);
+    finishCommand(tree, newTree, null, swapped);
   } catch (err) {
     reportPromptError(err);
     hideAllTransformationButtons();
@@ -3014,9 +3032,7 @@ function HandleDistribLButtonClick() {
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, transformed);
-    finishCommand(newTree);
+    finishCommand(tree, newTree, null, transformed);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3038,9 +3054,7 @@ function HandleDistribRButtonClick() {
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, transformed);
-    finishCommand(newTree);
+    finishCommand(tree, newTree, null, transformed);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3070,9 +3084,7 @@ function HandleZeroPowerButtonClick() {
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, transformed);
-    finishCommand(newTree);
+    finishCommand(tree, newTree, null, transformed);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3113,9 +3125,7 @@ function handleIdentityButtonClick(transformFn, verboseSequenceBuilder, finalize
       }
     }
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, finalTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, finalizedTransformed);
-    finishCommand(finalTree, verboseSequence);
+    finishCommand(tree, finalTree, verboseSequence, finalizedTransformed);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3143,9 +3153,7 @@ function handlePromptableIdentityButtonClick(transformFn, promptPredicate, promp
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, transformed);
-    finishCommand(newTree);
+    finishCommand(tree, newTree, null, transformed);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3168,10 +3176,9 @@ function HandlePromptButtonClick() {
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    TREE_UI_STATE.pendingPromptAction = "";
-    setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
-    setGeoGebraListValue(TREE_UI_STATE.subtreeName, transformed);
-    finishCommand(newTree);
+    if (finishCommand(tree, newTree, null, transformed)) {
+      TREE_UI_STATE.pendingPromptAction = "";
+    }
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3254,11 +3261,19 @@ function attachClickActions(target) {
   }
 }
 
-function finishCommand(newTree, verboseSequence) {
+function finishCommand(previousTree, newTree, verboseSequence, finalSubtree) {
+  if (treesEqual(previousTree, newTree)) {
+    return false;
+  }
+  setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
+  if (typeof finalSubtree !== "undefined") {
+    setGeoGebraListValue(TREE_UI_STATE.subtreeName, finalSubtree);
+  }
   updateDerivedOutputs(newTree, verboseSequence);
   DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
   clearSelectedSubtree();
   resetTraversalCaches();
+  return true;
 }
 
 function buildVerboseCondenseTermSequence(tree, path, subtree, transformed) {
@@ -3765,7 +3780,7 @@ function buildReduceNumericFrontSequence(tree) {
 function buildSingleReduceCommonFactorSequence(tree) {
   var context = getReduceTermRatioContext(tree);
   var pairInfo;
-  var arrangedRatio;
+  var explicitOneRatio;
   var current = cloneTree(tree);
   var sequence = [];
   var splitSubtree;
@@ -3784,17 +3799,21 @@ function buildSingleReduceCommonFactorSequence(tree) {
     return null;
   }
 
-  arrangedRatio = buildReduceFrontMovedRatio(context.ratio, pairInfo.numeratorIndex, pairInfo.denominatorIndex);
-  if (!treesEqual(arrangedRatio, context.ratio)) {
-    current = replaceSubtreeByPath(current, context.ratioPath, arrangedRatio);
+  explicitOneRatio = buildReduceExplicitOneNumeratorRatio(context.ratio, pairInfo.numeratorIndex, pairInfo.denominatorIndex);
+  if (explicitOneRatio && !treesEqual(explicitOneRatio, context.ratio)) {
+    current = replaceSubtreeByPath(current, context.ratioPath, explicitOneRatio);
     pushSequenceTree(sequence, current);
     context = getReduceTermRatioContext(current);
     if (!context) {
       return sequence.length > 0 ? sequence : null;
     }
+    pairInfo = findReduceCommonPowerPair(context.ratio);
+    if (!pairInfo) {
+      return sequence.length > 0 ? sequence : null;
+    }
   }
 
-  splitSubtree = buildReduceFrontPowerSplitSubtree(context.ratio);
+  splitSubtree = buildReduceSeparatedCommonFactorSubtree(context.ratio, pairInfo.numeratorIndex, pairInfo.denominatorIndex);
   if (!splitSubtree) {
     return sequence.length > 0 ? sequence : null;
   }
@@ -3802,7 +3821,7 @@ function buildSingleReduceCommonFactorSequence(tree) {
   current = replaceSubtreeByPath(current, context.ratioPath, splitSubtree);
   pushSequenceTree(sequence, current);
 
-  factorRatioPath = context.ratioPath + "1";
+  factorRatioPath = context.ratioPath + "2";
   factorRatioSubtree = getSubtreeByPath(current, factorRatioPath);
   exactIdentity = getMultIdTransform(factorRatioSubtree);
   if (exactIdentity && !treesEqual(exactIdentity, factorRatioSubtree)) {
@@ -3844,15 +3863,6 @@ function buildReduceFinalRatioCombineSequence(tree) {
   return [transformed];
 }
 
-function repeatPathStep(step, count) {
-  var out = "";
-  var i;
-  for (i = 0; i < count; i++) {
-    out += step;
-  }
-  return out;
-}
-
 function pushSequenceTree(sequence, tree) {
   sequence.push(tree);
   return tree;
@@ -3868,19 +3878,6 @@ function applyRequiredTransformAtPath(tree, path, transformFn, sequence) {
 
   tree = replaceSubtreeByPath(tree, path, transformed);
   pushSequenceTree(sequence, tree);
-  return tree;
-}
-
-function applyOptionalTransformAtPath(tree, path, transformFn, sequence) {
-  var subtree = getSubtreeByPath(tree, path);
-  var transformed = transformFn(subtree);
-
-  if (!transformed || treesEqual(transformed, subtree)) {
-    return tree;
-  }
-
-  tree = replaceSubtreeByPath(tree, path, transformed);
-  sequence.push(cloneTree(tree));
   return tree;
 }
 
@@ -4524,10 +4521,6 @@ function canZeroProdSubtree(tree) {
   return getZeroProdTransform(tree) !== null || isZeroLeaf(tree);
 }
 
-function canOnePowerSubtree(tree) {
-  return getOnePowerTransform(tree) !== null;
-}
-
 function canAddInvSubtree(tree) {
   return getAddInvTransform(tree) !== null || isZeroLeaf(tree);
 }
@@ -5065,7 +5058,7 @@ function buildSimplifySubtreeSequence(tree) {
   }
 
   sequence = buildSimplifyNoCleanUpSubtreeSequence(tree);
-  current = sequence.length > 0 ? cloneTree(sequence[sequence.length - 1]) : cloneTree(tree);
+  current = sequence.length > 0 ? sequence[sequence.length - 1] : tree;
 
   cleanupSequence = buildCleanUpSubtreeSequence(current);
   if (cleanupSequence && cleanupSequence.length > 0) {
@@ -5080,6 +5073,8 @@ function buildSimplifySubtreeSequence(tree) {
 function buildSimplifyNoCleanUpSubtreeSequence(tree) {
   var current;
   var next;
+  var currentPreview;
+  var nextPreview;
   var sequence = [];
   var iterations = 0;
 
@@ -5090,10 +5085,9 @@ function buildSimplifyNoCleanUpSubtreeSequence(tree) {
   current = cloneTree(tree);
   while (iterations < 50) {
     next = buildSimplifyNoCleanUpSinglePassTree(current, sequence);
-    if (
-      treesEqual(next, current) ||
-      treesEqual(getCleanUpPreviewTree(next), getCleanUpPreviewTree(current))
-    ) {
+    currentPreview = getCleanUpPreviewTree(current);
+    nextPreview = getCleanUpPreviewTree(next);
+    if (treesEqual(next, current) || treesEqual(nextPreview, currentPreview)) {
       break;
     }
     current = next;
@@ -5117,7 +5111,7 @@ function getCleanUpPreviewTree(tree) {
   var cleanupSequence = buildCleanUpSubtreeSequence(current);
 
   if (cleanupSequence && cleanupSequence.length > 0) {
-    current = cloneTree(cleanupSequence[cleanupSequence.length - 1]);
+    current = cleanupSequence[cleanupSequence.length - 1];
   }
 
   return current;
@@ -5783,6 +5777,70 @@ function buildReduceFrontPowerSplitSubtree(ratioTree) {
   ];
 }
 
+function buildReduceSeparatedCommonFactorSubtree(ratioTree, numeratorIndex, denominatorIndex) {
+  var numeratorFactors;
+  var denominatorFactors;
+  var commonNumeratorFactor;
+  var commonDenominatorFactor;
+  var numeratorRest;
+  var denominatorRest;
+
+  if (!isArray(ratioTree) || ratioTree.length !== 3 || ratioTree[0] !== "/") {
+    return null;
+  }
+
+  numeratorFactors = flattenProductFactors(ratioTree[1]);
+  denominatorFactors = flattenProductFactors(ratioTree[2]);
+
+  if (
+    numeratorIndex < 0 ||
+    numeratorIndex >= numeratorFactors.length ||
+    denominatorIndex < 0 ||
+    denominatorIndex >= denominatorFactors.length
+  ) {
+    return null;
+  }
+
+  commonNumeratorFactor = cloneTree(numeratorFactors.splice(numeratorIndex, 1)[0]);
+  commonDenominatorFactor = cloneTree(denominatorFactors.splice(denominatorIndex, 1)[0]);
+  numeratorRest = buildProductTree(numeratorFactors) || makeNumberNode(1, 1);
+  denominatorRest = buildProductTree(denominatorFactors) || makeNumberNode(1, 1);
+
+  return [
+    "*",
+    ["/", numeratorRest, denominatorRest],
+    ["/", commonNumeratorFactor, commonDenominatorFactor]
+  ];
+}
+
+function buildReduceExplicitOneNumeratorRatio(ratioTree, numeratorIndex, denominatorIndex) {
+  var numeratorFactors;
+  var denominatorFactors;
+
+  if (!isArray(ratioTree) || ratioTree.length !== 3 || ratioTree[0] !== "/") {
+    return null;
+  }
+
+  numeratorFactors = flattenProductFactors(ratioTree[1]);
+  denominatorFactors = flattenProductFactors(ratioTree[2]);
+
+  if (
+    numeratorFactors.length !== 1 ||
+    denominatorFactors.length <= 1 ||
+    numeratorIndex !== 0 ||
+    denominatorIndex < 0 ||
+    denominatorIndex >= denominatorFactors.length
+  ) {
+    return cloneTree(ratioTree);
+  }
+
+  return [
+    "/",
+    ["*", makeNumberNode(1, 1), cloneTree(numeratorFactors[0])],
+    cloneTree(ratioTree[2])
+  ];
+}
+
 function getReduceDivPowersTransform(tree) {
   var diff;
 
@@ -6210,53 +6268,6 @@ function buildFactorsFromPowerMap(commonMap) {
   return factors;
 }
 
-function extractCommonFactorsFromRemainders(remainders) {
-  var common = [];
-  var first = remainders.length > 0 ? remainders[0].slice(0) : [];
-  var i;
-  var j;
-  var matchIndex;
-
-  for (i = 0; i < first.length; i++) {
-    matchIndex = -1;
-    for (j = 1; j < remainders.length; j++) {
-      matchIndex = findMatchingFactorIndex(remainders[j], first[i]);
-      if (matchIndex === -1) {
-        break;
-      }
-    }
-
-    if (j === remainders.length) {
-      common.push(cloneTree(first[i]));
-      removeFirstMatchingFactor(remainders[0], first[i]);
-      for (j = 1; j < remainders.length; j++) {
-        removeFirstMatchingFactor(remainders[j], first[i]);
-      }
-    }
-  }
-
-  return common;
-}
-
-function findMatchingFactorIndex(factors, target) {
-  var i;
-
-  for (i = 0; i < factors.length; i++) {
-    if (treesEqual(factors[i], target)) {
-      return i;
-    }
-  }
-
-  return -1;
-}
-
-function removeFirstMatchingFactor(factors, target) {
-  var index = findMatchingFactorIndex(factors, target);
-  if (index !== -1) {
-    factors.splice(index, 1);
-  }
-}
-
 function buildFactoredInnerTerm(integerCoefficient, remainingFactors) {
   var factors = [];
   var coeffNode;
@@ -6410,30 +6421,6 @@ function transformSumNumerator(tree, transformFn) {
   }
 
   return transformFn(target);
-}
-
-function getIntegerCommonCoefficient(decomposed) {
-  var gcdValue = 0;
-  var i;
-  var coeff;
-
-  if (!decomposed || decomposed.length === 0) {
-    return null;
-  }
-
-  for (i = 0; i < decomposed.length; i++) {
-    coeff = decomposed[i].coefficient;
-    if (!isIntegerNumberLeaf(coeff)) {
-      return null;
-    }
-    gcdValue = gcdIntegers(gcdValue, numberNodeNumerator(coeff));
-  }
-
-  if (gcdValue === 0 || gcdValue === 1) {
-    return null;
-  }
-
-  return makeNumberNode(gcdValue, 1);
 }
 
 function buildProductTree(factors) {
@@ -6997,174 +6984,6 @@ function compareArrangeSumPowersDescending(leftExponent, rightExponent, leftTerm
   return leftKey.localeCompare(rightKey);
 }
 
-function collectStrictTermData(tree) {
-  var data = {
-    coefficient: makeNumberNode(1, 1),
-    entries: []
-  };
-
-  collectStrictTermDataInto(tree, false, data);
-  return data;
-}
-
-function collectStrictTermDataInto(tree, reciprocal, data) {
-  if (isNumberLeaf(tree)) {
-    data.coefficient = reciprocal
-      ? makeNumberNode(
-          numberNodeNumerator(data.coefficient) * numberNodeDenominator(tree),
-          numberNodeDenominator(data.coefficient) * numberNodeNumerator(tree)
-        )
-      : multiplyNumberNodes(data.coefficient, tree);
-    return;
-  }
-
-  if (isArray(tree) && tree.length === 2 && tree[0] === "neg") {
-    data.coefficient = multiplyNumberNodes(data.coefficient, makeNumberNode(-1, 1));
-    collectStrictTermDataInto(tree[1], reciprocal, data);
-    return;
-  }
-
-  if (isArray(tree) && tree.length === 3 && tree[0] === "*") {
-    collectStrictTermDataInto(tree[1], reciprocal, data);
-    collectStrictTermDataInto(tree[2], reciprocal, data);
-    return;
-  }
-
-  if (isArray(tree) && tree.length === 3 && tree[0] === "/") {
-    collectStrictTermDataInto(tree[1], reciprocal, data);
-    collectStrictTermDataInto(tree[2], !reciprocal, data);
-    return;
-  }
-
-  if (isArray(tree) && tree.length === 3 && tree[0] === "^") {
-    appendStrictTermEntry(data.entries, tree[1], tree[2], reciprocal);
-    return;
-  }
-
-  appendStrictTermEntry(data.entries, tree, makeNumberNode(1, 1), reciprocal);
-}
-
-function appendStrictTermEntry(entries, base, exponent, reciprocal) {
-  var i;
-
-  for (i = 0; i < entries.length; i++) {
-    if (treesEqual(entries[i].base, base)) {
-      if (reciprocal) {
-        entries[i].negative.push(cloneTree(exponent));
-      } else {
-        entries[i].positive.push(cloneTree(exponent));
-      }
-      return;
-    }
-  }
-
-  entries.push({
-    base: cloneTree(base),
-    positive: reciprocal ? [] : [cloneTree(exponent)],
-    negative: reciprocal ? [cloneTree(exponent)] : []
-  });
-}
-
-function buildNormalizedStrictTermTree(tree) {
-  var data = collectStrictTermData(tree);
-  var factors = [];
-  var i;
-  var entry;
-  var positiveExp;
-  var negativeExp;
-  var diff;
-
-  if (!isOneLeaf(data.coefficient)) {
-    factors.push(cloneTree(data.coefficient));
-  }
-
-  for (i = 0; i < data.entries.length; i++) {
-    entry = data.entries[i];
-    positiveExp = sumExponentTrees(entry.positive);
-    negativeExp = sumExponentTrees(entry.negative);
-
-    if (isZeroLeaf(positiveExp) && isZeroLeaf(negativeExp)) {
-      continue;
-    }
-    if (isZeroLeaf(negativeExp)) {
-      factors.push(buildPowerFactorFromExponent(entry.base, positiveExp));
-      continue;
-    }
-    if (isZeroLeaf(positiveExp)) {
-      factors.push(buildReciprocalPowerFactor(entry.base, negativeExp));
-      continue;
-    }
-
-    diff = subtractExponentTrees(positiveExp, negativeExp);
-    if (isZeroLeaf(diff)) {
-      continue;
-    }
-    if (isIntegerNumberLeaf(diff) && numberNodeNumerator(diff) > 0) {
-      factors.push(buildPowerFactorFromExponent(entry.base, diff));
-    } else if (isIntegerNumberLeaf(diff) && numberNodeNumerator(diff) < 0) {
-      factors.push(buildReciprocalPowerFactor(entry.base, makeNumberNode(-numberNodeNumerator(diff), 1)));
-    } else {
-      factors.push(["^", cloneTree(entry.base), cloneTree(diff)]);
-    }
-  }
-
-  if (factors.length === 0) {
-    return makeNumberNode(1, 1);
-  }
-
-  return simplifyTreeByBasicRules(buildProductTree(factors));
-}
-
-function buildReciprocalPowerFactor(base, exponent) {
-  if (isOneLeaf(exponent)) {
-    return ["/", makeNumberNode(1, 1), cloneTree(base)];
-  }
-  return ["/", makeNumberNode(1, 1), ["^", cloneTree(base), cloneTree(exponent)]];
-}
-
-function simplifyTreeByBasicRules(tree) {
-  var current;
-  var next;
-  var i;
-
-  if (!isArray(tree) || tree.length === 0 || isTypedLeaf(tree)) {
-    return cloneTree(tree);
-  }
-
-  current = [tree[0]];
-  for (i = 1; i < tree.length; i++) {
-    current.push(simplifyTreeByBasicRules(tree[i]));
-  }
-
-  while (true) {
-    next = computeExactNumberTree(current);
-    if (next && !treesEqual(next, current)) {
-      current = next;
-      continue;
-    }
-    next = getMultInvTransform(current) || getAddInvTransform(current);
-    if (!next && isAddIdMatch(current)) {
-      next = getAddIdTransform(current);
-    }
-    if (!next && isMultIdMatch(current)) {
-      next = getMultIdTransform(current);
-    }
-    if (!next && canZeroPowerSubtree(current) && isArray(current) && current.length === 3 && current[0] === "^" && isZeroLeaf(current[2])) {
-      next = getZeroPowerTransform(current);
-    }
-    if (!next && isOnePowerMatch(current)) {
-      next = getOnePowerTransform(current);
-    }
-    if (next && !treesEqual(next, current)) {
-      current = next;
-      continue;
-    }
-    break;
-  }
-
-  return current;
-}
-
 function buildAddTree(terms) {
   var out;
   var i;
@@ -7223,10 +7042,6 @@ function getPromptedZeroProdTransform() {
   }
 
   return ["*", cloneTree(base), makeNumberNode(0, 1)];
-}
-
-function promptForZeroPowerBase() {
-  return promptForExpression("Base for a^0:", "x");
 }
 
 function promptForExpression(message, defaultValue) {
@@ -7562,10 +7377,6 @@ function isConstantLeaf(tree, name) {
   return isArray(tree) && tree.length === 2 && tree[0] === "const" && tree[1] === name;
 }
 
-function formatComputedNumber(value) {
-  return formatNumberNode(value);
-}
-
 function makeNumberNode(numerator, denominator) {
   var gcdValue;
 
@@ -7832,16 +7643,6 @@ function rebuildLatexHistoryFromOperationHistory(history) {
   updateLatexOutputText();
 }
 
-function popLatexOutputHistory() {
-  if (TREE_UI_STATE.latexHistory.length > 1) {
-    TREE_UI_STATE.latexHistory.pop();
-  } else if (TREE_UI_STATE.latexHistory.length === 1) {
-    TREE_UI_STATE.latexHistory = [];
-  }
-
-  updateLatexOutputText();
-}
-
 function updateLatexOutputText() {
   var latex = latexHistoryToDisplay(TREE_UI_STATE.latexHistory);
   var name = TREE_UI_STATE.latexOutputName;
@@ -7956,15 +7757,66 @@ function findNewObjectNames(beforeNames, afterNames) {
   return out;
 }
 
+function trimRenderedTreeObjects(prefix, newNodeCount, newEdgeCount) {
+  var meta = TREE_UI_STATE.renderedTreeMeta;
+  var i;
+
+  if (!meta || meta.prefix !== prefix) {
+    return;
+  }
+
+  for (i = newEdgeCount; i < meta.edgeCount; i++) {
+    deleteIfExists(prefix + "_E" + i);
+    forgetUiObjectCache(prefix + "_E" + i);
+  }
+  for (i = newNodeCount; i < meta.nodeCount; i++) {
+    cleanupTrackedBoxAuxObjects(prefix + "_B" + i);
+    deleteIfExists(prefix + "_B" + i);
+    deleteIfExists(prefix + "_T" + i);
+    forgetUiObjectCache(prefix + "_B" + i);
+    forgetUiObjectCache(prefix + "_T" + i);
+  }
+}
+
+function resetTreeRenderingTracking() {
+  TREE_UI_STATE.renderedTreeMeta = null;
+  TREE_UI_STATE.renderedNodeBoxByPath = Object.create(null);
+  TREE_UI_STATE.renderedBoxAuxObjects = Object.create(null);
+  TREE_UI_STATE.selectedBoxName = "";
+}
+
+function hasTreeObjectsWithPrefix(prefix) {
+  var names = getAllObjectNamesSafe();
+  var i;
+
+  for (i = 0; i < names.length; i++) {
+    if (String(names[i]).indexOf(prefix + "_") === 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function shouldColdStartClearTree(prefix) {
+  return (!TREE_UI_STATE.renderedTreeMeta || TREE_UI_STATE.renderedTreeMeta.prefix !== prefix) &&
+    hasTreeObjectsWithPrefix(prefix);
+}
+
 function clearTreeDrawing(prefix) {
   var names = getAllObjectNamesSafe();
 
   for (var i = 0; i < names.length; i++) {
     if (String(names[i]).indexOf(prefix + "_") === 0) {
+      if (String(names[i]).indexOf(prefix + "_B") === 0) {
+        cleanupTrackedBoxAuxObjects(String(names[i]));
+      }
       ggbApplet.deleteObject(names[i]);
+      forgetUiObjectCache(String(names[i]));
     }
   }
 
+  resetTreeRenderingTracking();
   deleteIfExists(prefix + "_error");
 }
 
