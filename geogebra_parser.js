@@ -74,10 +74,20 @@ var TREE_UI_STATE = {
   latexOutputName: "latexoutput",
   historyName: "operationlist",
   redoHistoryName: "redolist",
+  restrictionHistoryName: "restrictionhistory",
+  redoRestrictionHistoryName: "redorestrictionhistory",
+  restrictionListName: "restrictionlist",
+  restrictionTextName: "RestrictionText",
+  restrictionViolationName: "RestrictionViolation",
+  restrictionViolationTextName: "RestrictionViolationText",
+  restrictionViolationNodeName: "RestrictionViolationNode",
   cachedTree: null,
   cachedSubtree: null,
   cachedHistory: null,
   cachedRedoHistory: null,
+  cachedRestrictionHistory: null,
+  cachedRedoRestrictionHistory: null,
+  cachedRestrictionList: null,
   productFlattenCache: null,
   addFlattenCache: null,
   objectVisibleCache: null,
@@ -495,6 +505,15 @@ function getSpecialListCacheKey(name) {
   if (name === TREE_UI_STATE.redoHistoryName) {
     return "cachedRedoHistory";
   }
+  if (name === TREE_UI_STATE.restrictionHistoryName) {
+    return "cachedRestrictionHistory";
+  }
+  if (name === TREE_UI_STATE.redoRestrictionHistoryName) {
+    return "cachedRedoRestrictionHistory";
+  }
+  if (name === TREE_UI_STATE.restrictionListName) {
+    return "cachedRestrictionList";
+  }
   return "";
 }
 
@@ -753,11 +772,36 @@ function parseExpressionToTree(input) {
     return t;
   }
 
-  function parseEquality() {
+  function parseLogicalOr() {
+    var left = parseLogicalAnd();
+    while (isLogicalKeywordToken(peek(), "or")) {
+      consume("identifier");
+      left = ["OR", left, parseLogicalAnd()];
+    }
+    return left;
+  }
+
+  function parseLogicalAnd() {
+    var left = parseLogicalNot();
+    while (isLogicalKeywordToken(peek(), "and")) {
+      consume("identifier");
+      left = ["AND", left, parseLogicalNot()];
+    }
+    return left;
+  }
+
+  function parseLogicalNot() {
+    if (isLogicalKeywordToken(peek(), "not")) {
+      consume("identifier");
+      return ["NOT", parseLogicalNot()];
+    }
+    return parseRelation();
+  }
+
+  function parseRelation() {
     var left = parseAddSub();
-    while (peek() && peek().type === "op" && peek().value === "=") {
-      consume("op", "=");
-      left = ["=", left, parseAddSub()];
+    while (peek() && peek().type === "op" && isRelationalOperator(peek().value)) {
+      left = [consume("op").value, left, parseAddSub()];
     }
     return left;
   }
@@ -833,10 +877,10 @@ function parseExpressionToTree(input) {
         var args = [];
 
         if (!(peek() && peek().type === "rparen")) {
-          args.push(parseEquality());
+          args.push(parseLogicalOr());
           while (peek() && peek().type === "comma") {
             consume("comma");
-            args.push(parseEquality());
+            args.push(parseLogicalOr());
           }
         }
 
@@ -853,7 +897,7 @@ function parseExpressionToTree(input) {
 
     if (t.type === "lparen") {
       consume("lparen");
-      var inside = parseEquality();
+      var inside = parseLogicalOr();
       consume("rparen");
       return inside;
     }
@@ -865,7 +909,7 @@ function parseExpressionToTree(input) {
     throw new Error("Input is empty");
   }
 
-  var result = parseEquality();
+  var result = parseLogicalOr();
   if (pos !== tokens.length) {
     if (canStartImplicitFactor(tokens[pos])) {
       throw new Error("Use '*' for multiplication.");
@@ -873,11 +917,20 @@ function parseExpressionToTree(input) {
     throw new Error("Unexpected symbol '" + tokens[pos].value + "'");
   }
   validateDefinedArithmeticSubtrees(result);
+  validateDefinedLogicalSubtrees(result);
   return result;
 }
 
 function canStartImplicitFactor(token) {
   return token && (token.type === "number" || token.type === "identifier" || token.type === "lparen");
+}
+
+function isLogicalKeywordToken(token, keyword) {
+  return token && token.type === "identifier" && String(token.value).toLowerCase() === keyword;
+}
+
+function isRelationalOperator(op) {
+  return op === "=" || op === "!=" || op === "≠" || op === "<" || op === ">" || op === "<=" || op === ">=" || op === "≤" || op === "≥";
 }
 
 function normalizeConstantName(name) {
@@ -908,7 +961,6 @@ function parseNumberTokenValue(value) {
 
 function validateDefinedArithmeticSubtrees(tree) {
   var i;
-  var value;
 
   if (!isArray(tree) || tree.length === 0) {
     return;
@@ -921,26 +973,36 @@ function validateDefinedArithmeticSubtrees(tree) {
   for (i = 1; i < tree.length; i++) {
     validateDefinedArithmeticSubtrees(tree[i]);
   }
+}
 
-  if (tree[0] === "/") {
-    ensureNoZeroArithmeticSubtrees(tree[2], "Can't divide by 0");
-  }
+function validateDefinedLogicalSubtrees(tree) {
+  var i;
 
-  if (tree[0] === "^") {
-    ensureNoInvalidZeroPowerBase(tree[1], tree[2]);
-  }
-
-  if (!isArithmeticExpressionTree(tree)) {
+  if (!isArray(tree) || tree.length === 0 || isTypedLeaf(tree)) {
     return;
   }
 
-  try {
-    evaluateArithmeticTree(tree);
-  } catch (err) {
-    if (safeErrorMessage(err) === "Division by zero") {
-      throw new Error("Can't divide by 0");
+  for (i = 1; i < tree.length; i++) {
+    validateDefinedLogicalSubtrees(tree[i]);
+  }
+
+  if (tree[0] === "NOT") {
+    if (tree.length !== 2) {
+      throw new Error("NOT needs 1 argument.");
     }
-    throw new Error("Undefined arithmetic expression.");
+    if (!isLogicalStatementTree(tree[1])) {
+      throw new Error("NOT requires a logical statement.");
+    }
+    return;
+  }
+
+  if (tree[0] === "AND" || tree[0] === "OR") {
+    if (tree.length !== 3) {
+      throw new Error(tree[0] + " needs 2 arguments.");
+    }
+    if (!isLogicalStatementTree(tree[1]) || !isLogicalStatementTree(tree[2])) {
+      throw new Error(tree[0] + " requires logical statements.");
+    }
   }
 }
 
@@ -982,6 +1044,40 @@ function isArithmeticExpressionTree(tree) {
   }
 
   return true;
+}
+
+function isLogicalOperatorTree(tree) {
+  return (
+    isArray(tree) &&
+    ((tree.length === 2 && tree[0] === "NOT") ||
+      (tree.length === 3 && (tree[0] === "AND" || tree[0] === "OR")))
+  );
+}
+
+function isRelationalTree(tree) {
+  return isArray(tree) && tree.length === 3 && isRelationalOperator(tree[0]);
+}
+
+function isLogicalAtomTree(tree) {
+  return (
+    isArray(tree) &&
+    tree.length === 2 &&
+    (tree[0] === "variable" || tree[0] === "const") &&
+    typeof tree[1] === "string"
+  );
+}
+
+function isLogicalStatementTree(tree) {
+  if (isLogicalAtomTree(tree)) {
+    return true;
+  }
+  if (isRelationalTree(tree)) {
+    return true;
+  }
+  if (isLogicalOperatorTree(tree)) {
+    return true;
+  }
+  return false;
 }
 
 function ensureNoZeroArithmeticSubtrees(tree, errorMessage) {
@@ -1343,6 +1439,29 @@ function tokenize(input) {
       continue;
     }
 
+    if (c === "!" && i + 1 < input.length && input.charAt(i + 1) === "=") {
+      tokens.push({ type: "op", value: "!=" });
+      i += 2;
+      continue;
+    }
+
+    if (c === "<" || c === ">") {
+      if (i + 1 < input.length && input.charAt(i + 1) === "=") {
+        tokens.push({ type: "op", value: c + "=" });
+        i += 2;
+        continue;
+      }
+      tokens.push({ type: "op", value: c });
+      i++;
+      continue;
+    }
+
+    if (c === "≠" || c === "≤" || c === "≥") {
+      tokens.push({ type: "op", value: c });
+      i++;
+      continue;
+    }
+
     if ("+-*/^=".indexOf(c) !== -1) {
       tokens.push({ type: "op", value: c });
       i++;
@@ -1661,8 +1780,14 @@ function treeToLatexAlwaysParen(node) {
     return "\\text{error}";
   }
 
-  if (op === "=" && node.length === 3) {
-    return "\\left(" + treeToLatexAlwaysParen(node[1]) + "=" + treeToLatexAlwaysParen(node[2]) + "\\right)";
+  if (isRelationalOperator(op) && node.length === 3) {
+    return (
+      "\\left(" +
+      treeToLatexAlwaysParen(node[1]) +
+      latexForRelationalOperator(op) +
+      treeToLatexAlwaysParen(node[2]) +
+      "\\right)"
+    );
   }
 
   if (op === "+" && node.length === 3) {
@@ -1687,6 +1812,18 @@ function treeToLatexAlwaysParen(node) {
 
   if (op === "neg" && node.length === 2) {
     return "\\left(-" + treeToLatexAlwaysParen(node[1]) + "\\right)";
+  }
+
+  if (op === "NOT" && node.length === 2) {
+    return "\\left(\\neg " + treeToLatexAlwaysParen(node[1]) + "\\right)";
+  }
+
+  if (op === "AND" && node.length === 3) {
+    return "\\left(" + treeToLatexAlwaysParen(node[1]) + " \\wedge " + treeToLatexAlwaysParen(node[2]) + "\\right)";
+  }
+
+  if (op === "OR" && node.length === 3) {
+    return "\\left(" + treeToLatexAlwaysParen(node[1]) + " \\vee " + treeToLatexAlwaysParen(node[2]) + "\\right)";
   }
 
   if (op === "root" && node.length === 3) {
@@ -1727,6 +1864,19 @@ function isSimpleLeafValue(node, value) {
     return numberNodeDenominator(node) === 1 && numberNodeNumerator(node) === parseInt(value, 10);
   }
   return isArray(node) && node.length === 2 && (node[0] === "variable" || node[0] === "const") && node[1] === value;
+}
+
+function latexForRelationalOperator(op) {
+  if (op === "!=" || op === "≠") {
+    return "\\neq ";
+  }
+  if (op === "<=" || op === "≤") {
+    return "\\le ";
+  }
+  if (op === ">=" || op === "≥") {
+    return "\\ge ";
+  }
+  return op;
 }
 
 function isTypedLeaf(node) {
@@ -2091,6 +2241,12 @@ function nodeLabelToDisplay(label) {
   if (label === "^") return "\uFF3E";
   if (label === "-") return "\u2014";
   if (label === "neg") return "\u2014";
+  if (label === "AND") return "\u2227";
+  if (label === "OR") return "\u2228";
+  if (label === "NOT") return "\u00AC";
+  if (label === "!=") return "\u2260";
+  if (label === "<=") return "\u2264";
+  if (label === ">=") return "\u2265";
   return String(label);
 }
 
@@ -2891,22 +3047,26 @@ function buttonExists(buttonName) {
 function ensureInitialExpressionInput() {
   var textName = TREE_UI_STATE.inputTextName;
   var boxName = TREE_UI_STATE.inputBoxName;
+  var boxExists = ggbApplet.exists && ggbApplet.exists(boxName);
 
   if (!(ggbApplet.exists && ggbApplet.exists(textName))) {
     ggbApplet.evalCommand(textName + ' = "x+1"');
   }
 
-  if (!(ggbApplet.exists && ggbApplet.exists(boxName))) {
+  if (!boxExists) {
     createInputBoxObject(boxName, textName);
+    boxExists = ggbApplet.exists && ggbApplet.exists(boxName);
   }
 
   if (ggbApplet.setAbsoluteScreenLocActive) {
     ggbApplet.setAbsoluteScreenLocActive(boxName, true);
   }
-  if (ggbApplet.setAbsoluteScreenLoc) {
-    ggbApplet.setAbsoluteScreenLoc(boxName, 40, 30);
-  } else if (ggbApplet.setCoords) {
-    ggbApplet.setCoords(boxName, 40, 30);
+  if (!boxExists) {
+    if (ggbApplet.setAbsoluteScreenLoc) {
+      ggbApplet.setAbsoluteScreenLoc(boxName, 40, 30);
+    } else if (ggbApplet.setCoords) {
+      ggbApplet.setCoords(boxName, 40, 30);
+    }
   }
   if (ggbApplet.setFixed) {
     ggbApplet.setFixed(boxName, false, true);
@@ -3094,6 +3254,8 @@ function HandleUndoButtonClick() {
   try {
     var history = getCurrentOperationHistory();
     var redoHistory = getCurrentRedoHistory();
+    var restrictionHistory = getCurrentRestrictionHistory();
+    var redoRestrictionHistory = getCurrentRedoRestrictionHistory();
     var undoneTree;
     var restoredTree;
 
@@ -3104,13 +3266,19 @@ function HandleUndoButtonClick() {
 
     undoneTree = history.pop();
     redoHistory.push(cloneTree(undoneTree));
+    if (restrictionHistory.length > 0) {
+      redoRestrictionHistory.push(cloneTree(restrictionHistory.pop()));
+    }
     restoredTree = cloneTree(history[history.length - 1]);
 
     setGeoGebraListValue(TREE_UI_STATE.historyName, history);
     setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, redoHistory);
+    setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+    setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, redoRestrictionHistory);
     TREE_UI_STATE.redoAvailable = redoHistory.length > 0;
     setGeoGebraListValue(TREE_UI_STATE.treeName, restoredTree);
     rebuildLatexHistoryFromOperationHistory(history);
+    rebuildCurrentRestrictionStateFromHistory();
     DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
     clearSelectedSubtree();
     clearAllErrorMessages();
@@ -3123,6 +3291,8 @@ function HandleRedoButtonClick() {
   try {
     var history = getCurrentOperationHistory();
     var redoHistory = getCurrentRedoHistory();
+    var restrictionHistory = getCurrentRestrictionHistory();
+    var redoRestrictionHistory = getCurrentRedoRestrictionHistory();
     var restoredTree;
 
     if (redoHistory.length === 0) {
@@ -3134,12 +3304,18 @@ function HandleRedoButtonClick() {
 
     restoredTree = cloneTree(redoHistory.pop());
     history.push(cloneTree(restoredTree));
+    if (redoRestrictionHistory.length > 0) {
+      restrictionHistory.push(cloneTree(redoRestrictionHistory.pop()));
+    }
 
     setGeoGebraListValue(TREE_UI_STATE.historyName, history);
     setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, redoHistory);
+    setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+    setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, redoRestrictionHistory);
     TREE_UI_STATE.redoAvailable = redoHistory.length > 0;
     setGeoGebraListValue(TREE_UI_STATE.treeName, restoredTree);
     rebuildLatexHistoryFromOperationHistory(history);
+    rebuildCurrentRestrictionStateFromHistory();
     DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
     clearSelectedSubtree();
     clearAllErrorMessages();
@@ -3152,6 +3328,8 @@ function HandleFirstListButtonClick() {
   try {
     var history = getCurrentOperationHistory();
     var redoHistory = getCurrentRedoHistory();
+    var restrictionHistory = getCurrentRestrictionHistory();
+    var redoRestrictionHistory = getCurrentRedoRestrictionHistory();
     var restoredTree;
 
     if (history.length <= 1) {
@@ -3161,15 +3339,21 @@ function HandleFirstListButtonClick() {
 
     while (history.length > 1) {
       redoHistory.push(cloneTree(history.pop()));
+      if (restrictionHistory.length > 0) {
+        redoRestrictionHistory.push(cloneTree(restrictionHistory.pop()));
+      }
     }
 
     restoredTree = cloneTree(history[0]);
 
     setGeoGebraListValue(TREE_UI_STATE.historyName, history);
     setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, redoHistory);
+    setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+    setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, redoRestrictionHistory);
     TREE_UI_STATE.redoAvailable = redoHistory.length > 0;
     setGeoGebraListValue(TREE_UI_STATE.treeName, restoredTree);
     rebuildLatexHistoryFromOperationHistory(history);
+    rebuildCurrentRestrictionStateFromHistory();
     DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
     clearSelectedSubtree();
     clearAllErrorMessages();
@@ -3182,6 +3366,8 @@ function HandleLastListButtonClick() {
   try {
     var history = getCurrentOperationHistory();
     var redoHistory = getCurrentRedoHistory();
+    var restrictionHistory = getCurrentRestrictionHistory();
+    var redoRestrictionHistory = getCurrentRedoRestrictionHistory();
     var restoredTree;
 
     if (redoHistory.length === 0) {
@@ -3194,15 +3380,21 @@ function HandleLastListButtonClick() {
     while (redoHistory.length > 0) {
       restoredTree = cloneTree(redoHistory.pop());
       history.push(cloneTree(restoredTree));
+      if (redoRestrictionHistory.length > 0) {
+        restrictionHistory.push(cloneTree(redoRestrictionHistory.pop()));
+      }
     }
 
     restoredTree = cloneTree(history[history.length - 1]);
 
     setGeoGebraListValue(TREE_UI_STATE.historyName, history);
     setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, redoHistory);
+    setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+    setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, redoRestrictionHistory);
     TREE_UI_STATE.redoAvailable = redoHistory.length > 0;
     setGeoGebraListValue(TREE_UI_STATE.treeName, restoredTree);
     rebuildLatexHistoryFromOperationHistory(history);
+    rebuildCurrentRestrictionStateFromHistory();
     DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
     clearSelectedSubtree();
     clearAllErrorMessages();
@@ -3370,6 +3562,7 @@ function handlePromptableIdentityButtonClick(transformFn, promptPredicate, promp
     var path = getCurrentTreePath();
     var subtree = getSubtreeByPath(tree, path);
     var transformed = transformFn(subtree);
+    var restrictionContext = { commandName: promptAction, path: path };
 
     if (!transformed && promptPredicate(subtree)) {
       setPendingPromptAction(promptAction);
@@ -3384,7 +3577,7 @@ function handlePromptableIdentityButtonClick(transformFn, promptPredicate, promp
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    finishCommand(tree, newTree, null, transformed);
+    finishCommand(tree, newTree, null, transformed, restrictionContext);
   } catch (err) {
     reportError(err);
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, ["error", [safeErrorMessage(err)]]);
@@ -3399,6 +3592,7 @@ function HandlePromptButtonClick() {
     var subtree = getSubtreeByPath(tree, path);
     var action = TREE_UI_STATE.pendingPromptAction || inferPromptAction(subtree);
     var transformed = getPromptedTransformForAction(action, subtree);
+    var restrictionContext = { commandName: action, path: path };
 
     if (!transformed) {
       updateCommuteButtonVisibility();
@@ -3407,7 +3601,7 @@ function HandlePromptButtonClick() {
 
     var newTree = replaceSubtreeByPath(tree, path, transformed);
 
-    if (finishCommand(tree, newTree, null, transformed)) {
+    if (finishCommand(tree, newTree, null, transformed, restrictionContext)) {
       TREE_UI_STATE.pendingPromptAction = "";
     }
   } catch (err) {
@@ -3492,15 +3686,58 @@ function attachClickActions(target) {
   }
 }
 
-function finishCommand(previousTree, newTree, verboseSequence, finalSubtree) {
+function finishCommand(previousTree, newTree, verboseSequence, finalSubtree, restrictionContext) {
+  var history;
+  var restrictionHistory;
+  var previousRestrictionSet;
+  var previousRestrictionHistoryLength;
+  var newTreeIndex;
+  var intrinsicRestrictions;
+  var commandRestrictions;
+  var nextRestrictionSet;
+  var addedCount;
+  var i;
+
   if (treesEqual(previousTree, newTree)) {
     return false;
   }
+  previousRestrictionHistoryLength = getCurrentRestrictionHistory().length;
   setGeoGebraListValue(TREE_UI_STATE.treeName, newTree);
   if (typeof finalSubtree !== "undefined") {
     setGeoGebraListValue(TREE_UI_STATE.subtreeName, finalSubtree);
   }
   updateDerivedOutputs(newTree, verboseSequence);
+  history = getCurrentOperationHistory();
+  restrictionHistory = getCurrentRestrictionHistory();
+  previousRestrictionSet = getLastRestrictionSet(restrictionHistory);
+  newTreeIndex = history.length;
+  intrinsicRestrictions = scanTreeForRestrictions(newTree, newTreeIndex);
+  if (!restrictionContext) {
+    restrictionContext = {};
+  }
+  restrictionContext.treeIndex = newTreeIndex;
+  commandRestrictions = collectCommandRestrictions(
+    restrictionContext.commandName || "",
+    previousTree,
+    newTree,
+    restrictionContext
+  );
+  nextRestrictionSet = appendNewRestrictionsDeduped(
+    previousRestrictionSet,
+    mergeRestrictionSets(intrinsicRestrictions, commandRestrictions),
+    history
+  );
+  addedCount = history.length - previousRestrictionHistoryLength;
+  for (i = 0; i < addedCount - 1; i++) {
+    restrictionHistory.push(cloneTree(previousRestrictionSet));
+  }
+  if (addedCount > 0) {
+    restrictionHistory.push(cloneTree(nextRestrictionSet));
+  }
+  setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionListName, nextRestrictionSet);
+  updateRestrictionViolationState(nextRestrictionSet, history);
+  updateRestrictionText();
   DrawListTree(TREE_UI_STATE.treeName, TREE_UI_STATE.prefix);
   clearSelectedSubtree();
   resetTraversalCaches();
@@ -4882,6 +5119,477 @@ function isSelectableNonEquationSubtree(tree) {
 
 function isEquationSubtree(tree) {
   return isArray(tree) && tree.length === 3 && tree[0] === "=";
+}
+
+function isRelationalSubtree(tree) {
+  return isRelationalTree(tree);
+}
+
+function appendTreePath(path, step) {
+  return String(path || "") + String(step);
+}
+
+function makeNodeReference(treeIndex, pathString) {
+  return ["node", treeIndex, String(pathString || "")];
+}
+
+function isNodeReference(node) {
+  return (
+    isArray(node) &&
+    node.length === 3 &&
+    node[0] === "node" &&
+    isIntegerValue(node[1]) &&
+    node[1] >= 1 &&
+    typeof node[2] === "string"
+  );
+}
+
+function makeRestriction(op, nodeRef, rhsTree) {
+  return [op, cloneTree(nodeRef), cloneTree(rhsTree)];
+}
+
+function isRestrictionEntry(node) {
+  return (
+    isArray(node) &&
+    node.length === 3 &&
+    isRelationalOperator(node[0]) &&
+    isNodeReference(node[1]) &&
+    isArray(node[2]) &&
+    node[2].length > 0
+  );
+}
+
+function getValidRestrictionSet(list) {
+  var out = [];
+  var i;
+
+  if (!isArray(list)) {
+    return out;
+  }
+
+  for (i = 0; i < list.length; i++) {
+    if (isRestrictionEntry(list[i])) {
+      out.push(cloneTree(list[i]));
+    }
+  }
+
+  return out;
+}
+
+function getValidRestrictionHistory(history) {
+  var out = [];
+  var i;
+
+  if (!isArray(history)) {
+    return out;
+  }
+
+  for (i = 0; i < history.length; i++) {
+    out.push(getValidRestrictionSet(history[i]));
+  }
+
+  return out;
+}
+
+function dedupeRestrictions(list) {
+  var out = [];
+  var i;
+  var j;
+  var found;
+
+  for (i = 0; i < list.length; i++) {
+    if (!isRestrictionEntry(list[i])) {
+      continue;
+    }
+    found = false;
+    for (j = 0; j < out.length; j++) {
+      if (treesEqual(out[j], list[i])) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      out.push(cloneTree(list[i]));
+    }
+  }
+
+  return out;
+}
+
+function mergeRestrictionSets() {
+  var merged = [];
+  var i;
+  var j;
+  var current;
+
+  for (i = 0; i < arguments.length; i++) {
+    current = arguments[i];
+    if (!isArray(current)) {
+      continue;
+    }
+    for (j = 0; j < current.length; j++) {
+      merged.push(cloneTree(current[j]));
+    }
+  }
+
+  return dedupeRestrictions(merged);
+}
+
+function isDefinitelyNumericTree(tree) {
+  if (!isArithmeticExpressionTree(tree)) {
+    return false;
+  }
+  try {
+    return isFiniteNumber(evaluateArithmeticTree(tree));
+  } catch (err) {
+    return false;
+  }
+}
+
+function isDefinitelyNonZeroTree(tree) {
+  if (!isDefinitelyNumericTree(tree)) {
+    return false;
+  }
+  return !nearlyEqualNumbers(evaluateArithmeticTree(tree), 0);
+}
+
+function isRestrictionAlwaysTrue(restriction, operationHistory) {
+  var leftTree;
+
+  if (!isRestrictionEntry(restriction)) {
+    return false;
+  }
+  if (!(restriction[0] === "!=" || restriction[0] === "≠")) {
+    return false;
+  }
+  if (!isZeroLeaf(restriction[2])) {
+    return false;
+  }
+
+  leftTree = resolveNodeReference(restriction[1], operationHistory);
+  if (!leftTree) {
+    return false;
+  }
+
+  return isDefinitelyNonZeroTree(leftTree);
+}
+
+function areRestrictionsSemanticallyEquivalent(left, right, operationHistory) {
+  var leftTree;
+  var rightTree;
+
+  if (!isRestrictionEntry(left) || !isRestrictionEntry(right)) {
+    return false;
+  }
+  if (left[0] !== right[0]) {
+    return false;
+  }
+  if (!treesEqual(left[2], right[2])) {
+    return false;
+  }
+
+  leftTree = resolveNodeReference(left[1], operationHistory);
+  rightTree = resolveNodeReference(right[1], operationHistory);
+  if (!leftTree || !rightTree) {
+    return false;
+  }
+
+  return treesEqual(leftTree, rightTree);
+}
+
+function appendNewRestrictionsDeduped(baseRestrictions, newRestrictions, operationHistory) {
+  var out = getValidRestrictionSet(baseRestrictions);
+  var i;
+  var j;
+  var candidate;
+  var seen;
+
+  if (!isArray(newRestrictions)) {
+    return out;
+  }
+
+  for (i = 0; i < newRestrictions.length; i++) {
+    candidate = newRestrictions[i];
+    if (!isRestrictionEntry(candidate)) {
+      continue;
+    }
+    if (isRestrictionAlwaysTrue(candidate, operationHistory)) {
+      continue;
+    }
+
+    seen = false;
+    for (j = 0; j < out.length; j++) {
+      if (
+        treesEqual(out[j], candidate) ||
+        areRestrictionsSemanticallyEquivalent(out[j], candidate, operationHistory)
+      ) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      out.push(cloneTree(candidate));
+    }
+  }
+
+  return out;
+}
+
+function nodeReferenceToDisplay(ref) {
+  var treeIndex = String(ref[1]);
+  var path = String(ref[2] || "");
+  var normalizedPath = path.indexOf(",") >= 0 ? path : path.split("").join(",");
+
+  if (path === "") {
+    return "[" + treeIndex + "]";
+  }
+
+  return "[" + treeIndex + "," + normalizedPath + "]";
+}
+
+function resolveNodeReference(ref, operationHistory) {
+  var history = getValidOperationHistory(operationHistory);
+  var treeIndex;
+  var path;
+
+  if (!isNodeReference(ref)) {
+    return null;
+  }
+
+  treeIndex = ref[1];
+  path = String(ref[2] || "").replace(/,/g, "");
+  if (treeIndex < 1 || treeIndex > history.length) {
+    return null;
+  }
+
+  return getSubtreeByPath(history[treeIndex - 1], path);
+}
+
+function scanTreeForRestrictions(tree, treeIndex) {
+  var out = [];
+  scanTreeForRestrictionsAtPath(tree, treeIndex, "", out);
+  return dedupeRestrictions(out);
+}
+
+function scanTreeForRestrictionsAtPath(tree, treeIndex, path, out) {
+  var i;
+  var denominatorPath;
+  var basePath;
+  var exponentPath;
+
+  if (!isArray(tree) || tree.length === 0) {
+    return;
+  }
+
+  if (!isTypedLeaf(tree)) {
+    for (i = 1; i < tree.length; i++) {
+      scanTreeForRestrictionsAtPath(tree[i], treeIndex, appendTreePath(path, i), out);
+    }
+  }
+
+  if (isTypedLeaf(tree)) {
+    return;
+  }
+
+  if (tree.length === 3 && tree[0] === "/") {
+    denominatorPath = appendTreePath(path, 2);
+    out.push(makeRestriction("!=", makeNodeReference(treeIndex, denominatorPath), makeNumberNode(0, 1)));
+  }
+
+  if (tree.length === 3 && tree[0] === "^") {
+    basePath = appendTreePath(path, 1);
+    exponentPath = appendTreePath(path, 2);
+
+    if (isZeroLeaf(tree[2])) {
+      out.push(makeRestriction("!=", makeNodeReference(treeIndex, basePath), makeNumberNode(0, 1)));
+    }
+
+    if (isZeroLeaf(tree[1])) {
+      out.push(makeRestriction(">", makeNodeReference(treeIndex, exponentPath), makeNumberNode(0, 1)));
+    }
+  }
+}
+
+function collectCommandRestrictions(commandName, previousTree, newTree, context) {
+  var restrictions = [];
+  var basePath = context && typeof context.path === "string" ? context.path : "";
+  var factorPath;
+
+  if (commandName === "MultProp") {
+    factorPath = appendTreePath(appendTreePath(basePath, 1), 1);
+    restrictions.push(makeRestriction("!=", makeNodeReference(context.treeIndex, factorPath), makeNumberNode(0, 1)));
+  } else if (commandName === "DevProp") {
+    factorPath = appendTreePath(appendTreePath(basePath, 1), 2);
+    restrictions.push(makeRestriction("!=", makeNodeReference(context.treeIndex, factorPath), makeNumberNode(0, 1)));
+  }
+
+  return restrictions;
+}
+
+function getCurrentRestrictionHistory() {
+  return getValidRestrictionHistory(getOptionalGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName));
+}
+
+function getCurrentRedoRestrictionHistory() {
+  return getValidRestrictionHistory(getOptionalGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName));
+}
+
+function getCurrentRestrictionList() {
+  return getValidRestrictionSet(getOptionalGeoGebraListValue(TREE_UI_STATE.restrictionListName));
+}
+
+function getLastRestrictionSet(history) {
+  if (!isArray(history) || history.length === 0) {
+    return [];
+  }
+  return getValidRestrictionSet(history[history.length - 1]);
+}
+
+function checkRestrictionViolation(restrictionList, operationHistory) {
+  var i;
+
+  for (i = 0; i < restrictionList.length; i++) {
+    if (isRestrictionViolated(restrictionList[i], operationHistory)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function getFirstRestrictionViolationNode(restrictionList, operationHistory) {
+  var i;
+  var restriction;
+  var nodeTree;
+
+  for (i = 0; i < restrictionList.length; i++) {
+    restriction = restrictionList[i];
+    if (isRestrictionViolated(restriction, operationHistory)) {
+      nodeTree = resolveNodeReference(restriction[1], operationHistory);
+      return nodeTree ? cloneTree(nodeTree) : [];
+    }
+  }
+
+  return [];
+}
+
+function updateRestrictionViolationState(restrictionList, operationHistory) {
+  var violated = checkRestrictionViolation(restrictionList, operationHistory);
+  var violationNode = violated ? getFirstRestrictionViolationNode(restrictionList, operationHistory) : [];
+  setGeoGebraBooleanValue(TREE_UI_STATE.restrictionViolationName, violated);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionViolationNodeName, violationNode);
+  setGeoGebraTextValue(
+    TREE_UI_STATE.restrictionViolationTextName,
+    violated && isArray(violationNode) && violationNode.length > 0
+      ? treeToLatex(violationNode)
+      : ""
+  );
+}
+
+function isRestrictionViolated(restriction, operationHistory) {
+  var leftTree;
+  var leftValue;
+  var rightValue;
+  var op;
+
+  if (!isRestrictionEntry(restriction)) {
+    return false;
+  }
+
+  leftTree = resolveNodeReference(restriction[1], operationHistory);
+  if (!leftTree || !isArithmeticExpressionTree(leftTree) || !isArithmeticExpressionTree(restriction[2])) {
+    return false;
+  }
+
+  try {
+    leftValue = evaluateArithmeticTree(leftTree);
+    rightValue = evaluateArithmeticTree(restriction[2]);
+  } catch (err) {
+    return false;
+  }
+
+  op = restriction[0];
+  if (op === "!=" || op === "≠") {
+    return leftValue === rightValue;
+  }
+  if (op === "=") {
+    return leftValue !== rightValue;
+  }
+  if (op === ">") {
+    return !(leftValue > rightValue);
+  }
+  if (op === "<") {
+    return !(leftValue < rightValue);
+  }
+  if (op === ">=" || op === "≥") {
+    return !(leftValue >= rightValue);
+  }
+  if (op === "<=" || op === "≤") {
+    return !(leftValue <= rightValue);
+  }
+
+  return false;
+}
+
+function restrictionToLatex(restriction) {
+  return (
+    "\\text{" +
+    nodeReferenceToDisplay(restriction[1]) +
+    "}" +
+    latexForRelationalOperator(restriction[0]) +
+    stripOuterVisualParens(treeToLatexAlwaysParen(restriction[2]))
+  );
+}
+
+function restrictionListToLatex(list) {
+  var parts = [];
+  var i;
+
+  for (i = 0; i < list.length; i++) {
+    if (isRestrictionEntry(list[i])) {
+      parts.push(restrictionToLatex(list[i]));
+    }
+  }
+
+  return parts.join(",\\;");
+}
+
+function updateRestrictionText() {
+  setGeoGebraTextValue(TREE_UI_STATE.restrictionTextName, restrictionListToLatex(getCurrentRestrictionList()));
+}
+
+function rebuildRestrictionHistoryFromOperationHistory(history) {
+  var restrictionHistory = [];
+  var currentSet = [];
+  var intrinsicRestrictions;
+  var i;
+
+  for (i = 0; i < history.length; i++) {
+    intrinsicRestrictions = scanTreeForRestrictions(history[i], i + 1);
+    currentSet = mergeRestrictionSets(currentSet, intrinsicRestrictions);
+    restrictionHistory.push(cloneTree(currentSet));
+  }
+
+  setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, restrictionHistory);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionListName, getLastRestrictionSet(restrictionHistory));
+  updateRestrictionViolationState(getLastRestrictionSet(restrictionHistory), history);
+  updateRestrictionText();
+}
+
+function rebuildCurrentRestrictionStateFromHistory() {
+  var history = getCurrentOperationHistory();
+  var restrictionHistory = getCurrentRestrictionHistory();
+  var currentRestrictions;
+
+  if (restrictionHistory.length !== history.length) {
+    rebuildRestrictionHistoryFromOperationHistory(history);
+    return;
+  }
+
+  currentRestrictions = getLastRestrictionSet(restrictionHistory);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionListName, currentRestrictions);
+  updateRestrictionViolationState(currentRestrictions, history);
+  updateRestrictionText();
 }
 
 function getAddIdTransform(tree) {
@@ -8137,22 +8845,32 @@ function updateDerivedOutputs(tree, verboseSequence) {
 
 function clearRedoHistory() {
   var redoHistory = getCurrentRedoHistory();
+  var redoRestrictionHistory = getCurrentRedoRestrictionHistory();
 
-  if (redoHistory.length === 0 && !TREE_UI_STATE.redoAvailable) {
+  if (redoHistory.length === 0 && redoRestrictionHistory.length === 0 && !TREE_UI_STATE.redoAvailable) {
     return;
   }
   setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, []);
+  setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, []);
   setRedoButtonVisible(false);
 }
 
 function resetOperationHistories() {
   setGeoGebraListValue(TREE_UI_STATE.historyName, []);
   setGeoGebraListValue(TREE_UI_STATE.redoHistoryName, []);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionHistoryName, []);
+  setGeoGebraListValue(TREE_UI_STATE.redoRestrictionHistoryName, []);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionListName, []);
+  setGeoGebraListValue(TREE_UI_STATE.restrictionViolationNodeName, []);
+  setGeoGebraTextValue(TREE_UI_STATE.restrictionTextName, "");
+  setGeoGebraTextValue(TREE_UI_STATE.restrictionViolationTextName, "");
+  setGeoGebraBooleanValue(TREE_UI_STATE.restrictionViolationName, false);
   TREE_UI_STATE.redoAvailable = false;
 }
 
 function ensureDerivedOutputsInitialized(tree) {
   ensureHistoryInitialized(tree);
+  ensureRestrictionStateInitialized(tree);
   ensureLatexOutputInitialized(treeToLatex(tree));
 }
 
@@ -8177,6 +8895,23 @@ function appendTreeToHistory(tree) {
     history.push(cloneTree(tree));
     setGeoGebraListValue(TREE_UI_STATE.historyName, history);
   }
+}
+
+function ensureRestrictionStateInitialized(tree) {
+  var history = getCurrentOperationHistory();
+  var restrictionHistory = getCurrentRestrictionHistory();
+
+  if (history.length === 0) {
+    history = [cloneTree(tree)];
+    setGeoGebraListValue(TREE_UI_STATE.historyName, history);
+  }
+
+  if (restrictionHistory.length !== history.length) {
+    rebuildRestrictionHistoryFromOperationHistory(history);
+    return;
+  }
+
+  rebuildCurrentRestrictionStateFromHistory();
 }
 
 function ensureLatexOutputInitialized(latex) {
@@ -8250,7 +8985,7 @@ function latexHistoryToDisplay(history) {
   var lines = [];
 
   for (var i = 0; i < history.length; i++) {
-    lines.push("\\rightarrow & " + stripOuterVisualParens(history[i]));
+    lines.push("\\text{[" + String(i + 1) + "]} & " + stripOuterVisualParens(history[i]));
   }
 
   if (lines.length === 0) {
@@ -8269,6 +9004,8 @@ function exposePublicApi(target) {
   target.ParseButtonAction = ParseButtonAction;
   target.ParseStringtoList = ParseStringtoList;
   target.PrintListToLatex = PrintListToLatex;
+  target.PrintListtoLatex = PrintListToLatex;
+  target.PrintTreeToLatex = PrintListToLatex;
   target.ArrangeTerm = ArrangeTerm;
   target.CleanUp = CleanUp;
   target.CondenseTerm = CondenseTerm;
